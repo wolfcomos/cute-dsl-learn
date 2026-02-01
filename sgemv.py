@@ -34,7 +34,6 @@ def sgemv_k32_f32_kernel(
             b = blkB[(warp_lane, 0), (k, 0)]
             c = cutlass.Float32(a) * cutlass.Float32(b) + c
         
-        cute.arch.sync_warp()
         res = cute.arch.warp_reduction_sum(c, threads_in_group=WARP_SIZE)
 
         if warp_lane == 0:
@@ -101,7 +100,6 @@ def sgemv_k128_f32x4_kernel(
             c += cutlass.Float32(a_vec[3]) * cutlass.Float32(b_vec[3])
 
         
-        cute.arch.sync_warp()
         res = cute.arch.warp_reduction_sum(c, threads_in_group=WARP_SIZE)
 
         if warp_lane == 0:
