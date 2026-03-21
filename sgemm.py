@@ -178,9 +178,19 @@ def kernel(
     thr_mma = tiled_mma.get_slice(tidx)
 
     # Partition blocked tensors from global tensors
+    # (bM, bK, RestK)   
     gA = cute.local_tile(a, mma_tiler_mnk, mma_coord_mnk, proj=(1, None, 1))
+    # (bN, bK, RestK)
     gB = cute.local_tile(b, mma_tiler_mnk, mma_coord_mnk, proj=(None, 1, 1))
+    # (bM, bN)
     gC = cute.local_tile(c, mma_tiler_mnk, mma_coord_mnk, proj=(1, 1, None))
+
+    debug_layout_map("a", a)
+    debug_layout_map("b", b)
+    debug_layout_map("c", c)
+    debug_layout_map("gA/local_tile", gA)
+    debug_layout_map("gB/local_tile", gB)
+    debug_layout_map("gC/local_tile", gC)
 
     # Allocate SMEM
     smem = cutlass.utils.SmemAllocator()
@@ -198,11 +208,19 @@ def kernel(
 
     thr_copy_a = tiled_copy_a.get_slice(tidx)
     thr_copy_b = tiled_copy_b.get_slice(tidx)
-
+    debug_layout_map("thr_copy_a", thr_copy_a)
+    debug_layout_map("thr_copy_b", thr_copy_b)
+    # thread maps to the index to load in global memory
     tAgA = thr_copy_a.partition_S(gA)
     tBgB = thr_copy_b.partition_S(gB)
+    # thread maps to the index to store in shared memory
     tAsA = thr_copy_a.partition_D(sA)
     tBsB = thr_copy_b.partition_D(sB)
+
+    debug_layout_map("tAgA/partition_S", tAgA)
+    debug_layout_map("tBgB/partition_S", tBgB)
+    debug_layout_map("tAsA/partition_D", tAsA)
+    debug_layout_map("tBsB/partition_D", tBsB)
 
     # Allocate TMEM columns
     tmem_alloc_barrier = pipeline.NamedBarrier(
@@ -215,7 +233,6 @@ def kernel(
     )
     num_tmem_cols = 512
     tmem.allocate(num_tmem_cols)
-    # Allocate all TMEM columns
     tmem_alloc_barrier = pipeline.NamedBarrier(
         barrier_id=1,
         num_threads=threads_per_cta,
@@ -227,10 +244,15 @@ def kernel(
     num_tmem_cols = 512
     tmem.allocate(num_tmem_cols)
 
-    # Prefetch tma descriptor
-    if warp_idx == 0:
-        cpasync.prefetch_descriptor(tma_atom_a)
-        cpasync.prefetch_descriptor(tma_atom_b)
+    # Prefetch
+    # k_pipe_max = ab_stages
+    k_pipe_max =cute.size(tAsA, mode=[3])
+    # dynamic calculated number of k tiles to be loaded
+    k_tile_count = cute.size(tAgA, mode=[3])
+    gmem_pipe_read = cutlass.Int32(0)
+    debug_layout_map("k_pipe_max", k_pipe_max)
+    debug_layout_map("k_tile_count", k_tile_count)
+    debug_layout_map("gmem_pipe_read", gmem_pipe_read)
 
     # Pipeline configuration
     num_tma_copy_bytes = cute.size_in_bytes(
