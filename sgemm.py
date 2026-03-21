@@ -134,10 +134,10 @@ def host_function(
     print(f"[layout-map] launch grid_shape={grid_shape}, block={threads_per_cta}x1x1")
     kernel(
         tiled_mma,
-        a_tma_atom,
-        a_tma_tensor,
-        b_tma_atom,
-        b_tma_tensor,
+        tiled_copy_a,
+        tiled_copy_b,
+        a,
+        b,
         c,
         a_smem_layout,
         b_smem_layout,
@@ -157,13 +157,13 @@ class SharedStorage:
 @cute.kernel
 def kernel(
     tiled_mma: cute.TiledMma,
-    tma_atom_a: cute.CopyAtom,
-    mA_mkl: cute.Tensor,
-    tma_atom_b: cute.CopyAtom,
-    mB_nkl: cute.Tensor,
-    mC_mnl: cute.Tensor,
-    a_smem_layout: cute.ComposedLayout,
-    b_smem_layout: cute.ComposedLayout,
+    tiled_copy_a: cute.TiledCopy,
+    tiled_copy_b: cute.TiledCopy,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    a_smem_layout: cute.Layout,
+    b_smem_layout: cute.Layout,
 ):
     #
     # 1. Prepare args
@@ -175,23 +175,46 @@ def kernel(
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     bidx, bidy, _ = cute.arch.block_idx()
     mma_coord_mnk = (bidx, bidy, None)
+    thr_mma = tiled_mma.get_slice(tidx)
+
+    # Partition blocked tensors from global tensors
+    gA = cute.local_tile(a, mma_tiler_mnk, mma_coord_mnk, proj=(1, None, 1))
+    gB = cute.local_tile(b, mma_tiler_mnk, mma_coord_mnk, proj=(None, 1, 1))
+    gC = cute.local_tile(c, mma_tiler_mnk, mma_coord_mnk, proj=(1, 1, None))
 
     # Allocate SMEM
     smem = cutlass.utils.SmemAllocator()
     storage = smem.allocate(SharedStorage)
     sA = smem.allocate_tensor(
         element_type=io_dtype,
-        layout=a_smem_layout.outer,
-        byte_alignment=128,
-        swizzle=a_smem_layout.inner,
+        layout=a_smem_layout,
+        byte_alignment=128
     )
     sB = smem.allocate_tensor(
         element_type=io_dtype,
-        layout=b_smem_layout.outer,
-        byte_alignment=128,
-        swizzle=b_smem_layout.inner,
+        layout=b_smem_layout,
+        byte_alignment=128
     )
 
+    thr_copy_a = tiled_copy_a.get_slice(tidx)
+    thr_copy_b = tiled_copy_b.get_slice(tidx)
+
+    tAgA = thr_copy_a.partition_S(gA)
+    tBgB = thr_copy_b.partition_S(gB)
+    tAsA = thr_copy_a.partition_D(sA)
+    tBsB = thr_copy_b.partition_D(sB)
+
+    # Allocate TMEM columns
+    tmem_alloc_barrier = pipeline.NamedBarrier(
+        barrier_id=1,
+        num_threads=threads_per_cta,
+    )
+    tmem = utils.TmemAllocator(
+        storage.tmem_holding_buf,
+        barrier_for_retrieve=tmem_alloc_barrier,
+    )
+    num_tmem_cols = 512
+    tmem.allocate(num_tmem_cols)
     # Allocate all TMEM columns
     tmem_alloc_barrier = pipeline.NamedBarrier(
         barrier_id=1,
