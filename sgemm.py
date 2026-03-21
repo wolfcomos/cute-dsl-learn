@@ -254,6 +254,34 @@ def kernel(
     debug_layout_map("k_tile_count", k_tile_count)
     debug_layout_map("gmem_pipe_read", gmem_pipe_read)
 
+    cute.copy(
+        tiled_copy_a,
+        tAgA[(None, None, None, gmem_pipe_read)], # first K tile to load
+        tAsA[(None, None, None, 0)], # first K tile to store
+    )
+    cute.copy(
+        tiled_copy_b,
+        tBgB[(None, None, None, gmem_pipe_read)], # first K tile to load
+        tBsB[(None, None, None, 0)], # first K tile to store
+    )
+    cute.arch.cp_async_commit_group()
+    gmem_pipe_read = gmem_pipe_read + 1 if gmem_pipe_read < k_tile_count else cutlass.Int32(0)
+
+    for k_tile in range(1, k_pipe_max - 1):
+        if k_tile < k_tile_count:
+            cute.copy(
+                tiled_copy_a, # copy atom, the true piece of copy fragment
+                tAgA[(None, None, None, gmem_pipe_read)], # k tile to load in global memory
+                tAsA[(None, None, None, k_tile)], # k tile to store in shared memory
+            )
+            cute.copy(
+                tiled_copy_b,
+                tBgB[(None, None, None, gmem_pipe_read)], 
+                tBsB[(None, None, None, k_tile)], 
+            )
+        gmem_pipe_read = gmem_pipe_read + 1 if gmem_pipe_read < k_tile_count else cutlass.Int32(0)
+        cute.arch.cp_async_commit_group()
+
     # Pipeline configuration
     num_tma_copy_bytes = cute.size_in_bytes(
         io_dtype, cute.select(a_smem_layout, mode=[0, 1, 2])
