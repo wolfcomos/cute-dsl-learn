@@ -206,6 +206,10 @@ def kernel(
         byte_alignment=128
     )
 
+    cta_sync_barrier = pipeline.NamedBarrier(
+        barrier_id=1, num_threads=threads_per_cta
+    )
+
     thr_copy_a = tiled_copy_a.get_slice(tidx)
     thr_copy_b = tiled_copy_b.get_slice(tidx)
     debug_layout_map("thr_copy_a", thr_copy_a)
@@ -222,27 +226,6 @@ def kernel(
     debug_layout_map("tAsA/partition_D", tAsA)
     debug_layout_map("tBsB/partition_D", tBsB)
 
-    # Allocate TMEM columns
-    tmem_alloc_barrier = pipeline.NamedBarrier(
-        barrier_id=1,
-        num_threads=threads_per_cta,
-    )
-    tmem = utils.TmemAllocator(
-        storage.tmem_holding_buf,
-        barrier_for_retrieve=tmem_alloc_barrier,
-    )
-    num_tmem_cols = 512
-    tmem.allocate(num_tmem_cols)
-    tmem_alloc_barrier = pipeline.NamedBarrier(
-        barrier_id=1,
-        num_threads=threads_per_cta,
-    )
-    tmem = utils.TmemAllocator(
-        storage.tmem_holding_buf,
-        barrier_for_retrieve=tmem_alloc_barrier,
-    )
-    num_tmem_cols = 512
-    tmem.allocate(num_tmem_cols)
 
     # Prefetch
     # k_pipe_max = ab_stages
@@ -281,186 +264,97 @@ def kernel(
             )
         gmem_pipe_read = gmem_pipe_read + 1 if gmem_pipe_read < k_tile_count else cutlass.Int32(0)
         cute.arch.cp_async_commit_group()
-
-    # Pipeline configuration
-    num_tma_copy_bytes = cute.size_in_bytes(
-        io_dtype, cute.select(a_smem_layout, mode=[0, 1, 2])
-    ) + cute.size_in_bytes(io_dtype, cute.select(b_smem_layout, mode=[0, 1, 2]))
-    ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
-        num_stages=ab_stages,
-        producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-        consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-        tx_count=num_tma_copy_bytes,
-        barrier_storage=storage.ab_mbar_ptr.data_ptr(),
-    ).make_participants()
-    acc_producer, acc_consumer = pipeline.PipelineUmmaAsync.create(
-        num_stages=acc_stage,
-        producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-        consumer_group=pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, threads_per_cta
-        ),
-        barrier_storage=storage.acc_mbar_ptr.data_ptr(),
-    ).make_participants()
-
-    # Partition tensors for MMA and make fragments
-    # (bM, bK, RestK)
-    gA = cute.local_tile(mA_mkl, mma_tiler_mnk, mma_coord_mnk, proj=(1, None, 1))
-    # (bN, bK, RestK)
-    gB = cute.local_tile(mB_nkl, mma_tiler_mnk, mma_coord_mnk, proj=(None, 1, 1))
-    # (bM, bN)
-    gC = cute.local_tile(mC_mnl, mma_tiler_mnk, mma_coord_mnk, proj=(1, 1, None))
-    if tidx == 0 and bidx == 0 and bidy == 0:
-        print("[layout-map] ---- kernel mapping ----")
-        debug_layout_map("gA/local_tile", gA)
-        debug_layout_map("gB/local_tile", gB)
-        debug_layout_map("gC/local_tile", gC)
-    thr_mma = tiled_mma.get_slice(0)
+    # (MMA, MMA_M, MMA_K, ab_stages)
+    tCsA = thr_mma.partition_A(sA)
+    # (MMA, MMA_N, MMA_K, ab_stages)
+    tCsB = thr_mma.partition_B(sB)
+    # (MMA, MMA_M, MMA_N, ab_stages)
+    tCgC = thr_mma.partiton_C(gC)
     # (MMA, MMA_M, MMA_K)
-    tCgA = thr_mma.partition_A(gA)
+    tCrA = tiled_mma.make_fragment_A(sA[None, None, None, 0])
     # (MMA, MMA_N, MMA_K)
-    tCgB = thr_mma.partition_B(gB)
+    tCrB = tiled_mma.make_fragment_B(sB[None, None, None, 0])
     # (MMA, MMA_M, MMA_N)
-    tCgC = thr_mma.partition_C(gC)
-    # (MMA, MMA_M, MMA_K)
-    tCrA = tiled_mma.make_fragment_A(sA)
-    # (MMA, MMA_N, MMA_K)
-    tCrB = tiled_mma.make_fragment_B(sB)
-    # (MMA, MMA_M, MMA_N)
-    acc_shape = tiled_mma.partition_shape_C(mma_tiler_mnk[:2])
-    # (MMA, MMA_M, MMA_N)
-    tCtAcc = tiled_mma.make_fragment_C(acc_shape)
-    if tidx == 0 and bidx == 0 and bidy == 0:
-        debug_layout_map("tCgA/partition_A", tCgA)
-        debug_layout_map("tCgB/partition_B", tCgB)
-        debug_layout_map("tCgC/partition_C", tCgC)
-        debug_layout_map("tCrA/fragment_A", tCrA)
-        debug_layout_map("tCrB/fragment_B", tCrB)
-        debug_layout_map("tCtAcc/fragment_C", tCtAcc)
-    # Partition tensors for TMA; This requires the tensors partitioned for MMA
-    tAsA, tAgA = cute.nvgpu.cpasync.tma_partition(
-        tma_atom_a,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(sA, 0, 3),
-        cute.group_modes(tCgA, 0, 3),
-    )
-    tBsB, tBgB = cute.nvgpu.cpasync.tma_partition(
-        tma_atom_b,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(sB, 0, 3),
-        cute.group_modes(tCgB, 0, 3),
-    )
-    if tidx == 0 and bidx == 0 and bidy == 0:
-        debug_layout_map("tAsA/tma_dst_A", tAsA)
-        debug_layout_map("tAgA/tma_src_A", tAgA)
-        debug_layout_map("tBsB/tma_dst_B", tBsB)
-        debug_layout_map("tBgB/tma_src_B", tBgB)
-
-    # CTA-wide sync before retrieving the pointer to the start of the allocated TMEM
-    # Only warp 0 does the allocation so we need to sync before retrieving the TMEM start address
-    tmem.wait_for_alloc()
-    tmem_ptr = tmem.retrieve_ptr(acc_dtype)
-    # Swap the pointer in tCtAcc
-    tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc.layout)
-    if tidx == 0 and bidx == 0 and bidy == 0:
-        debug_layout_map("tCtAcc/remapped_to_tmem", tCtAcc)
-
-    subtile_cnt = 4
-    # (EpiTile)
-    epi_tiler = (
-        (cute.size(tCtAcc, mode=[0, 0]), cute.size(tCtAcc, mode=[0, 1]) // subtile_cnt),
-    )
-    # (EpiTile, NumTiles)
-    tCtAcc_epi = cute.zipped_divide(tCtAcc, epi_tiler)
-    # (EpiTile, NumTiles)
-    gC_epi = cute.zipped_divide(tCgC, epi_tiler)
-    if tidx == 0 and bidx == 0 and bidy == 0:
-        debug_layout_map("tCtAcc_epi/zipped_divide", tCtAcc_epi)
-        debug_layout_map("gC_epi/zipped_divide", gC_epi)
-
-    # Every thread loads 32x128 bits
-    tmem_atom = cute.make_copy_atom(
-        tcgen05.Ld32x32bOp(tcgen05.Repetition.x64),
-        cutlass.Float32,
-    )
-    tmem_tiled_copy = tcgen05.make_tmem_copy(tmem_atom, tCtAcc_epi[None, 0])
-    tmem_thr_copy = tmem_tiled_copy.get_slice(tidx)
-
-    # (TmemCpy,NumTmemCpy,NumTiles)
-    tDtC = tmem_thr_copy.partition_S(tCtAcc_epi)
-    # (TmemCpy,NumTmemCpy,NumTiles)
-    tDgC = tmem_thr_copy.partition_D(gC_epi)
-
-    # (TmemCpy,NumTmemCpy)
-    tCrAcc = cute.make_rmem_tensor(tDgC[None, None, 0].shape, acc_dtype)
-    # (TmemCpy,NumTmemCpy)
-    tCrC = cute.make_rmem_tensor(tDgC[None, None, 0].shape, io_dtype)
+    tCrC = tiled_mma.make_fragment_C(tCgC)
+    tCrC.fill(0.0)
+    smem_pipe_read = cutlass.Int32(0)
+    smem_pipe_write = cutlass.Int32(k_pipe_max - 1)
+    tCsA_p = tCsA[(None, None, None, smem_pipe_read)]
+    tCsB_p = tCsB[(None, None, None, smem_pipe_read)]
+    debug_layout_map("tCgC", tCgC)
+    debug_layout_map("tCrA", tCrA)
+    debug_layout_map("tCrB", tCrB)
+    debug_layout_map("tCrC", tCrC)
+    debug_layout_map("tCsA_p", tCsA_p)
+    debug_layout_map("tCsB_p", tCsB_p)
+    # K direction iterations of a single MMA instruction/atom executes
+    k_block_max = cute.size(tCrA, mode=[2])
+    if k_block_max > 1:
+        cute.arch.cp_async_wait_group(k_pipe_max - 2)
+        cta_sync_barrier.arrive_and_wait()
+        cute.autovec_copy(tCsA_p[None, None, 0], tCrA[None, None, 0])
+        cute.autovec_copy(tCsB_p[None, None, 0], tCrB[None, None, 0])
+  
 
     #
     # 2. Main loop
     #
-    num_k_tiles = cute.size(gA, mode=[2])
-    if warp_idx == 0:
-        # Wait for a empty accumulator buffer
-        acc_empty = acc_producer.acquire_and_advance()
-        for k_tile_idx in cutlass.range(num_k_tiles):
-            # Issue TMA loads
-            ab_empty = ab_producer.acquire_and_advance()
-            cute.copy(
-                tma_atom_a,
-                tAgA[(None, ab_empty.count)],
-                tAsA[(None, ab_empty.index)],
-                tma_bar_ptr=ab_empty.barrier,
-            )
-            cute.copy(
-                tma_atom_b,
-                tBgB[(None, ab_empty.count)],
-                tBsB[(None, ab_empty.index)],
-                tma_bar_ptr=ab_empty.barrier,
-            )
+    for i in range(k_tile_count):
+        for k_block in range(k_block_max):
+            # After one K stages of MMA instruction/atom executes
+            # Reindex/moving pointer to the next stage of shared memory data
+            if k_block == k_block_max - 1:
+                tCsA_p = tCsA[(None, None, None, smem_pipe_read)]
+                tCsB_p = tCsB[(None, None, None, smem_pipe_read)]
+                # it doesnt issue copy instruction, but add a barrier here to wait previous read instructions
+                # to complete
+                cute.arch.cp_async_wait_group(k_pipe_max - 2)
+                cta_sync_barrier.arrive_and_wait()
+            
+            # Reload the next K mma tile shared memory data into registers
+            k_block_next = (k_block + 1) % k_block_max
+            cute.autovec_copy(tCsA_p[None, None, k_block_next], tCrA[None, None, k_block_next])
+            cute.autovec_copy(tCsB_p[None, None, k_block_next], tCrB[None, None, k_block_next])
 
-            # Execute one K-block worth of MMA instructions
-            ab_full = ab_consumer.wait_and_advance()
-            num_k_blocks = cute.size(tCrA, mode=[2])
-            for k_block_idx in cutlass.range_constexpr(num_k_blocks):
-                k_block_coord = (None, None, k_block_idx, ab_full.index)
-                cute.gemm(
-                    tiled_mma,
-                    tCtAcc,
-                    tCrA[k_block_coord],
-                    tCrB[k_block_coord],
-                    tCtAcc,
+            if k_block == 0:
+                cute.copy(
+                    tiled_copy_a,
+                    tAgA[(None, None, None, gmem_pipe_read)],
+                    tAsA[(None, None, None, gmem_pipe_write)],
                 )
-                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
 
-            # Signal that the A/B buffers have been consumed and are ready for the next load
-            ab_full.release()
+            # Execute the MMA instruction/atom
+            cute.gemm(
+                tiled_mma,
+                tCrC,
+                tCrA[None, None, k_block],
+                tCrB[None, None, k_block],
+                tCrC,
+            )
 
-        # Signal that the accumulator is fully computed
-        acc_empty.commit()
+            if k_block == 0:
+                cute.copy(
+                    tiled_copy_b,
+                    tBgB[(None, None, None, gmem_pipe_read)],
+                    tBsB[(None, None, None, gmem_pipe_write)],
+                )
+                cute.arch.cp_async_commit_group()
+                smem_pipe_write = smem_pipe_read
+                smem_pipe_read += 1
+                if smem_pipe_read >= k_pipe_max - 1:
+                    smem_pipe_read = 0
+                gmem_pipe_read = gmem_pipe_read + 1 if gmem_pipe_read < k_tile_count else cutlass.Int32(0)
 
     #
     # 3. Epilogue
     #
+    cute.arch.cp_async_wait_group(0)
+    cta_sync_barrier.arrive_and_wait()
+    cute.autovec_copy(tCrC, tCgC)
 
-    # Release TMEM allocation lock
-    tmem.relinquish_alloc_permit()
 
-    # Wait for the accumulator buffer to be full
-    acc_full = acc_consumer.wait_and_advance()
 
-    # TMEM -> RMEM -> GEMM
-    # Sub-tiling for better instruction-level parallelism
-    for i in cutlass.range(cute.size(tDtC, mode=[2])):
-        cute.copy(tmem_tiled_copy, tDtC[None, None, i], tCrAcc)
-        tCrC.store(tCrAcc.load().to(io_dtype))
-        cute.autovec_copy(tCrC, tDgC[None, None, i])
-    acc_full.release()
 
-    # Deallocate TMEM
-    pipeline.sync(barrier_id=1)
-    tmem.free(tmem_ptr)
 
 
 def benchmark(callable, a_tensor, b_tensor, c_tensor):
